@@ -126,6 +126,7 @@ class MiniT2ISampler(io.ComfyNode):
                 io.Int.Input("height", default=512, min=512, max=16384, step=8, tooltip="Canvas height when no image is connected (defaults to the first control map's size if left at 512x512)."),
                 io.Float.Input("global_structure", default=0.0, min=0.0, max=1.0, step=0.05, tooltip="Canvases at least 1024 on the short side: follows the composition of a downscaled whole-canvas pass (fading out late in sampling) so the 512x512 tiles don't each compose their own scene. Use about 1 for text to image or high denoise. 0 disables."),
                 MiniT2IControlType.Input("control", optional=True, tooltip="Use MiniT2I Control"),
+                io.String.Input("negative_prompt", default="", multiline=True, optional=True, tooltip="Optional negative prompt for CFG (used when guidance != 1.0). Leave empty to use the model's default unconditional mask."),
             ],
             outputs=[
                 io.Image.Output(),
@@ -133,36 +134,48 @@ class MiniT2ISampler(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, prompt, steps, guidance, model, text_encoder, seed, denoise, tile_overlap, tile_batch_size=4, temporal_consistency=0.0, shared_noise=0.0, flow_consistency=0.0, width=512, height=512, global_structure=0.0, image=None, control=None) -> io.NodeOutput:
+    def execute(cls, prompt, steps, guidance, model, text_encoder, seed, denoise, tile_overlap, tile_batch_size=4, temporal_consistency=0.0, shared_noise=0.0, flow_consistency=0.0, width=512, height=512, global_structure=0.0, image=None, control=None, negative_prompt="") -> io.NodeOutput:
         transformer = model.model.module
         te_module = text_encoder.model.module
         tokenizer = text_encoder.model.tokenizer
         prompt_length = transformer.mmjit_config.prompt_length
-        cache_key = (prompt, prompt_length)
-        cached_embeds = _PROMPT_CACHE.get(cache_key)
+        neg_text = negative_prompt if isinstance(negative_prompt, str) and negative_prompt.strip() and guidance != 1.0 else None
+
+        pos_key = (prompt, prompt_length)
+        neg_key = (neg_text, prompt_length) if neg_text is not None else None
+        cached_pos = _PROMPT_CACHE.get(pos_key)
+        cached_neg = _PROMPT_CACHE.get(neg_key) if neg_key is not None else None
 
         depth_models = [c["depth_model"] for c in control or [] if "depth_model" in c]
-        if cached_embeds is not None:
-            _PROMPT_CACHE.move_to_end(cache_key)
-            mm.load_models_gpu([model] + depth_models)
-            text_emb, attn_mask = cached_embeds
-        else:
+        need_te = cached_pos is None or (neg_key is not None and cached_neg is None)
+        if need_te:
             mm.load_models_gpu([model, text_encoder] + depth_models)
             te_device = next(te_module.parameters()).device
+        else:
+            mm.load_models_gpu([model] + depth_models)
+
+        def encode_cached(text_str, key, cached):
+            if cached is not None:
+                _PROMPT_CACHE.move_to_end(key)
+                return cached
             with torch.no_grad():
                 tokens = tokenizer(
-                    [prompt],
+                    [text_str],
                     return_tensors="pt",
                     padding="max_length",
                     truncation=True,
                     max_length=prompt_length,
                 )
                 input_ids = tokens.input_ids.to(te_device)
-                attn_mask = tokens.attention_mask.to(te_device)
-                text_emb = te_module(input_ids=input_ids, attention_mask=attn_mask).last_hidden_state
-            _PROMPT_CACHE[cache_key] = (text_emb.detach().cpu(), attn_mask.detach().cpu())
+                mask = tokens.attention_mask.to(te_device)
+                emb = te_module(input_ids=input_ids, attention_mask=mask).last_hidden_state
+            _PROMPT_CACHE[key] = (emb.detach().cpu(), mask.detach().cpu())
             if len(_PROMPT_CACHE) > _PROMPT_CACHE_MAX:
                 _PROMPT_CACHE.popitem(last=False)
+            return emb, mask
+
+        text_emb, attn_mask = encode_cached(prompt, pos_key, cached_pos)
+        neg_embeds = encode_cached(neg_text, neg_key, cached_neg) if neg_key is not None else None
 
         size = transformer.mmjit_config.image_size
         batch_sizes = ([image.shape[0]] if image is not None else []) + [c["image"].shape[0] for c in (control or [])]
@@ -188,6 +201,17 @@ class MiniT2ISampler(io.ComfyNode):
         if num_images > 1:
             text_emb = text_emb.expand(num_images, -1, -1)
             attn_mask = attn_mask.expand(num_images, -1)
+            if neg_embeds is not None:
+                neg_embeds = (neg_embeds[0].expand(num_images, -1, -1), neg_embeds[1].expand(num_images, -1))
+
+        flow_images = None
+        if image is None and control and num_images > 1 and flow_consistency > 0.0:
+            # Prefer dense geometry maps (depth > normal > edge) for optical flow on control-only video batches.
+            priority = {"depth": 0, "normal": 1, "edge": 2}
+            candidates = [c for c in control if c["image"].shape[0] == num_images]
+            if candidates:
+                best = min(candidates, key=lambda c: priority.get(c["type"], 99))
+                flow_images = (best["image"][..., :3].movedim(-1, 1).float() * 2.0 - 1.0)
 
         guide = Guide(control, height, width, transformer.device) if control else None
 
@@ -218,6 +242,8 @@ class MiniT2ISampler(io.ComfyNode):
             callback=callback,
             guide=guide,
             prompt_embeds=(text_emb, attn_mask),
+            negative_prompt_embeds=neg_embeds,
+            flow_images=flow_images,
             output_type="pt",
         )
 

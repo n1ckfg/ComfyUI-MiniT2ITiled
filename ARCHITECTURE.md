@@ -12,7 +12,7 @@
 | `MiniT2I.py` | ComfyUI node definitions (`MiniT2ITextEncoder`, `MiniT2ILoader`, `MiniT2ISampler`, `MiniT2IControl`), the `MiniT2IModule` wrapper and `ModelPatcher` integration. |
 | `pipeline.py` | Self-contained model implementation (`MMJiT`, `DiffusionModel` with tiling and guidance hooks), Diffusers wrappers (`MiniT2IMMJiTModel`, `MiniT2IFlowMatchScheduler`), and inference pipelines (`MiniT2ITextToImagePipeline`, `MiniT2IPipeline`). |
 | `control.py` | Control losses (`EdgeControl`, `DepthControl`, `NormalControl`) and the `Guide` that turns them into a sampling correction. |
-| `temporal.py` | Optical-flow estimation (OpenCV DIS with pure-PyTorch multi-scale Lucas-Kanade fallback), forward-backward occlusion masks, per-tile flow grids for temporal attention, variance-preserving 2× sub-pixel noise warping, early-step $x_0$ anchoring, and post-sampling motion-compensated bilateral stabilization. |
+| `temporal.py` | Optical-flow estimation (torchvision `raft_small` with pre-smoothed OpenCV DIS and pure-PyTorch multi-scale Lucas-Kanade fallbacks), forward-backward occlusion masks, per-tile flow grids, variance-preserving drift-free 2× sub-pixel noise warping, non-spatial global color/tone matching, bicubic $x_0$ anchoring, and post-sampling motion-compensated bilateral stabilization. |
 | `example_workflows/MiniT2I_example.json` | Reference text-to-image workflow connecting the loaders, sampler, and `PreviewImage`. |
 | `pyproject.toml` | Package metadata and Comfy Registry (`[tool.comfy]`) configuration. |
 | `.github/workflows/publish.yml` | Publishes the pack to the Comfy Registry. |
@@ -100,6 +100,7 @@ flowchart LR
   - `width` / `height` (`Int`, default `512`, range `512–16384`, step `8`): the canvas size when no `image` is connected (falls back to the first `control` map's size if left at `512 × 512`).
   - `global_structure` (`Float`, default `0.0`, range `0.0–1.0`, step `0.05`): weight of the pooled whole-canvas pass (see *Global structure* below).
   - `control` (`MINIT2I_CONTROL`, optional)
+  - `negative_prompt` (`String`, multiline, optional, default `""`): optional negative prompt for CFG when `guidance != 1.0`; empty falls back to the model's learned `mask_token`.
   - New inputs are appended after the existing widgets, so saved workflows keep their widget values.
 - **Outputs:** `IMAGE`
 - **Behavior:**
@@ -137,9 +138,8 @@ Default (`b16`) configuration:
    - Dual-stream blocks with separate norms, QKV projections, output projections, and `SwiGLUMlp`s for image and text streams.
    - Shared Q/K `RMSNorm` and joint attention over concatenated `[txt, img]` sequences using `MultiModalRotaryEmbeddingFast` (1D RoPE on text tokens, 2D RoPE via `VisionRotaryEmbeddingFast` on the square image token grid).
    - Attention is computed with `torch.nn.functional.scaled_dot_product_attention`. When `temporal_consistency > 0` on multi-frame batches (`B > 1`):
-     - Without optical flow, cross-frame attention runs on all blocks except the final `min(3, depth // 4)` blocks, cosine-tapers to `0` by 70% progress, and includes the unwarped frame-`0` anchor at 20% of cross-frame weight during the first 40% of steps.
-     - With optical flow (`flow_consistency > 0`), frame `f - 1`'s pre-RoPE K/V tokens are warped on the `32 × 32` patch grid via `temporal.build_tile_flow_grids` before applying 2D RoPE, the unwarped frame-`0` anchor is omitted, and cross-frame attention is limited to the first half of blocks (`max(1, depth // 2)`) and the first 45% of steps so it aligns global color/style without pinning sub-16px intra-patch textures to static screen coordinates.
-     - Each warped `prev` token's weight is scaled by the confidence in the third channel of the flow grid: forward-backward visibility × "the source lies inside the tile". The weight it loses goes back to the current frame, so disoccluded regions don't attend to unrelated content. All weights conserve total image-vs-text softmax mass and preserve exact identity on frame `0`.
+     - Without optical flow (`flow_consistency == 0`), cross-frame attention runs on all blocks except the final `min(3, depth // 4)` blocks, cosine-tapers to `0` by 70% progress, and includes the unwarped frame-`0` anchor at 20% of cross-frame weight during the first 40% of steps.
+     - With optical flow (`flow_consistency > 0`), spatial `16 × 16` patch cross-frame attention is disabled (preventing sub-16px brushstrokes from locking to screen coordinates), and `temporal_consistency` instead runs non-spatial global color/tone matching (`temporal.stabilize_color_tone`) on $x_0$ across frames. All spatial attention weights conserve total image-vs-text softmax mass and preserve exact identity on frame `0`.
 5. **Output Head (`FinalLayer` + `unpatchify`):**
    - Applies `RMSNorm` and a linear projection to `patch_size * patch_size * out_channels` directly on the image tokens, and reshapes back to `(B, 3, H, W)`.
 
@@ -148,12 +148,13 @@ Time runs from $t = 0$ (noise) to $t = 1$ (clean image).
 - **x-Prediction:** The network predicts the clean image $x_0 = \text{MMJiT}(x_t, t, \text{text}, \text{mask})$. The implied velocity is
   $$v = \frac{x_0 - x_t}{\max(1 - t,\; 0.001)}$$
   Since $v$ is affine in $x_0$ at a fixed $x_t$ and $t$, CFG, tile blending and the guidance correction all act on $x_0$ directly.
-- **Classifier-Free Guidance (`_cfg_x0`):** Runs conditional (`mask`) and unconditional (`zeros_like(mask)`) inputs in one forward pass and returns `lerp(x0_uncond, x0_cond, cfg_scale)` (identical to CFG on $v$), plus `x0_cond` for guidance. The unconditional half is skipped when `guidance == 1.0` or $t$ is outside `cfg_interval`.
+- **Classifier-Free Guidance (`_cfg_x0`):** Runs conditional (`mask`) and unconditional (`negative_prompt` embeddings if provided, otherwise `zeros_like(mask)` using the learned `mask_token`) inputs in one forward pass and returns `lerp(x0_uncond, x0_cond, cfg_scale)` (identical to CFG on $v$), plus `x0_cond` for guidance. The unconditional half is skipped when `guidance == 1.0` or $t$ is outside `cfg_interval`.
 - **Tiling (`tile_starts`, `tile_weights`, `tiled_x0`):**
   - The canvas is covered by `image_size × image_size` tiles spread evenly, so neighbours overlap by at least `tile_overlap` pixels.
   - Each tile gets a separable linear-ramp window, normalized so the windows sum to 1 at every pixel.
   - Tiles are evaluated in balanced batches of up to `max(1, tile_batch_size // B)` tiles per forward pass, halving the batch on OOM.
   - The canvas state, the windows and the blend accumulator are `float32`. Only the tile inputs are cast to the transformer dtype.
+  - On tiled axes where adding `patch_size` (16 px) does not increase the tile count (e.g., 720p, 1024×1024, 1080p, 4K), each Euler step reflect-pads and cycles the canvas sub-patch phase `(sy_i, sx_i) ∈ [0..15]²` via a low-discrepancy 2D R2 sequence, eliminating fixed `16 × 16` patch-grid and tile-seam alignment at zero extra tile cost.
   - A 512 × 512 canvas takes a direct single-tile fast path with no blending buffer.
 - **Global structure (`add_global_x0`):** Independent 512 × 512 tiles each compose their own scene (for example a grid of separate subjects at 4K). When `global_structure > 0` and the short side is at least `2 × image_size`, each step also runs a pooled whole-canvas pass:
   - $x_t$ is average-pooled by $f = \lfloor \min(H, W) / 512 \rfloor$ and scaled by $a = 1 / (t + (1 - t)/f)$. Pooling divides the i.i.d. noise std by $f$, so the result is a valid state at time $a \cdot t$.
@@ -168,10 +169,10 @@ Time runs from $t = 0$ (noise) to $t = 1$ (clean image).
 - **Euler Integrator (`sample`):**
   - The text preamble (`MMJiT.prepare_text`) is precomputed once each for conditional and unconditional conditioning.
   - Integrates from $t_\text{start}$ to $1.0$ over `n_T` uniform steps, with $t_i$ as Python floats. Each step is $x \leftarrow \text{lerp}(x, x_0, (t_{i+1} - t_i) / \max(1 - t_i, 0.001))$, i.e. $x + (t_{i+1} - t_i) \cdot v$.
-  - When `flow_consistency > 0` on multi-frame image batches, `temporal.anchor_x0` blends each frame's $x_0$ toward the previous frame's, bicubic-warped along the backward optical flow. The blend is masked by the occlusion confidence and cosine-tapered to `0` at 80% progress so moving textures carry cleanly across `16 × 16` patch boundaries while the final steps sharpen crisp grain.
+  - When `flow_consistency > 0` on multi-frame batches, `temporal.stabilize_color_tone` (if `temporal_consistency > 0`) aligns per-frame global RGB mean/std without spatial locking, and `temporal.anchor_x0` blends each frame's $x_0$ toward the previous frame's, bicubic-warped along the backward optical flow (masked by occlusion confidence and cosine-tapered to `0` at 80% progress).
   - After sampling, a bicubic motion-compensated bilateral filter (`temporal.temporal_bilateral_stabilize`, `sigma_r = 0.08`, `max_blend = 0.35`) damps residual high-frequency shimmer without blurring moving grain or edges.
 - **Optical flow:**
-  - `compute_optical_flow` estimates flow on the CPU with OpenCV DIS (`finest_scale = 0`, long side at most 1024) and keeps flows and occlusion masks at that resolution (flow values in canvas pixels).
+  - `compute_optical_flow` prefers `torchvision.models.optical_flow.raft_small` (at up to `640 px`, offloaded back to CPU after flow estimation so VRAM is not pinned) and falls back cleanly to pre-smoothed OpenCV DIS (`σ = 2.0`, `finest_scale = 1`, `patch_size = 16`, `var_iters = 20`, `var_alpha = 80`) or pure-PyTorch Lucas-Kanade when offline. On control-only multi-frame batches without `image`, flow is estimated from the best multi-frame control map (`depth` > `normal` > `edge`).
   - `frame_flow` upsamples one frame pair at a time to canvas size, so a 4K clip doesn't hold full-resolution flow for every frame.
   - `warp_noise_sequence` tracks per-cell fractional rounding residuals across frames (preventing `< 0.25 px/frame` lockup and cumulative speed slip) and writes frames into one preallocated output.
 - **Control Guidance:**

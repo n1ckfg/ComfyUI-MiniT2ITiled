@@ -10,6 +10,33 @@ except ImportError:
     cv2 = None
     np = None
 
+try:
+    from torchvision.models.optical_flow import Raft_Small_Weights, raft_small
+except ImportError:
+    Raft_Small_Weights = None
+    raft_small = None
+
+_RAFT_MODEL = None
+_RAFT_UNAVAILABLE = False
+
+
+def _get_raft_small():
+    """Lazily load torchvision raft_small (kept on CPU between calls to avoid pinning VRAM)."""
+    global _RAFT_MODEL, _RAFT_UNAVAILABLE
+    if _RAFT_UNAVAILABLE or raft_small is None:
+        return None
+    if _RAFT_MODEL is None:
+        try:
+            model = raft_small(weights=Raft_Small_Weights.DEFAULT)
+            model.eval()
+            for p in model.parameters():
+                p.requires_grad_(False)
+            _RAFT_MODEL = model
+        except Exception:
+            _RAFT_UNAVAILABLE = True
+            return None
+    return _RAFT_MODEL
+
 
 def _make_base_grid(height: int, width: int, device: torch.device) -> torch.Tensor:
     ys = torch.arange(height, device=device, dtype=torch.float32)
@@ -108,22 +135,94 @@ def _calc_pair_flow_cv2(gray_a, gray_b, dis_estimator):
     return torch.from_numpy(flow).permute(2, 0, 1).unsqueeze(0).float()
 
 
-def compute_optical_flow(images: torch.Tensor, max_side: int = 1024):
+def _calc_pair_flow_raft(model, img_cur: torch.Tensor, img_prev: torch.Tensor):
+    """Run RAFT-small on both (cur->prev) and (prev->cur) in a single 2-item batch."""
+    pair_a = torch.cat([img_cur, img_prev], dim=0)
+    pair_b = torch.cat([img_prev, img_cur], dim=0)
+    with torch.no_grad():
+        flows = model(pair_a, pair_b)[-1].float()
+    return flows[0:1], flows[1:2]
+
+
+def _make_dis_estimator():
+    if not hasattr(cv2, "DISOpticalFlow_create"):
+        return None
+    dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+    # Larger patches + stronger variational propagation prevent DIS from stalling at 0
+    # on smooth/noisy surfaces (skin, walls, dark clothing) while keeping motion edges clean.
+    dis.setFinestScale(1)
+    dis.setPatchSize(16)
+    dis.setPatchStride(4)
+    dis.setVariationalRefinementIterations(20)
+    dis.setVariationalRefinementAlpha(80.0)
+    return dis
+
+
+def compute_optical_flow(images: torch.Tensor, max_side: int = 1024, canvas_size=None, raft_max_side: int = 640):
     """Compute backward optical flow (f -> f-1) and soft non-occlusion masks for consecutive frames.
 
-    Both are returned at the estimation resolution (long side at most max_side) so large canvases
-    don't keep full-resolution flow per frame; use frame_flow() to get one pair at canvas size.
+    Uses torchvision's learned RAFT-small when available (resolving smooth interiors and sensor noise),
+    falling back to pre-smoothed OpenCV DIS or pure-PyTorch multi-scale Lucas-Kanade when offline.
+    Both are returned at estimation resolution so large canvases don't keep full-resolution flow per frame;
+    use frame_flow() to get one pair at canvas size.
 
     Args:
         images: (B, 3, H, W) tensor in [-1, 1], B > 1.
-        max_side: Maximum dimension used for flow estimation.
+        max_side: Maximum dimension used for classical (DIS/LK) flow estimation.
+        canvas_size: Optional (H_canvas, W_canvas) if `images` is at a different resolution than the canvas.
+        raft_max_side: Maximum dimension used for RAFT-small flow estimation (multiple of 8, >= 128).
 
     Returns:
         bwd_flows: (B - 1, 2, h, w) float32 tensor, (dx, dy) in canvas pixels.
         occ_masks: (B - 1, 1, h, w) float32 tensor in [0, 1] (1 = visible in previous frame, 0 = disoccluded/OOB).
     """
     b, _, h, w = images.shape
+    ch, cw = (h, w) if canvas_size is None else canvas_size
     device = images.device
+
+    raft = _get_raft_small()
+    if raft is not None:
+        scale = min(1.0, raft_max_side / max(h, w))
+        fh = max(128, int(round(h * scale / 8.0)) * 8)
+        fw = max(128, int(round(w * scale / 8.0)) * 8)
+        rgb_raft = images.detach().float().cpu().clamp(-1.0, 1.0)
+        if (fh, fw) != (h, w):
+            rgb_raft = F.interpolate(rgb_raft, size=(fh, fw), mode="bilinear", align_corners=False)
+        raft_device = device
+        try:
+            raft.to(raft_device)
+            bwd_list = []
+            occ_list = []
+            base_small = _make_base_grid(fh, fw, torch.device("cpu"))[None]
+            for f in range(1, b):
+                img_cur = rgb_raft[f : f + 1].to(raft_device)
+                img_prev = rgb_raft[f - 1 : f].to(raft_device)
+                bwd, fwd = _calc_pair_flow_raft(raft, img_cur, img_prev)
+                bwd, fwd = bwd.cpu(), fwd.cpu()
+                warped_fwd = warp_image(fwd, bwd)
+                err_sq = (bwd + warped_fwd).pow(2).sum(dim=1, keepdim=True)
+                mag_sq = bwd.pow(2).sum(dim=1, keepdim=True) + warped_fwd.pow(2).sum(dim=1, keepdim=True)
+                thresh = (0.01 * mag_sq + 0.5).sqrt()
+                err = err_sq.clamp(min=0.0).sqrt()
+                conf = ((thresh * 1.5 - err) / (thresh * 0.75).clamp(min=0.25)).clamp(0.0, 1.0)
+                coords = base_small + bwd
+                in_bounds = (
+                    (coords[:, 0:1] >= 0.0)
+                    & (coords[:, 0:1] <= fw - 1.0)
+                    & (coords[:, 1:2] >= 0.0)
+                    & (coords[:, 1:2] <= fh - 1.0)
+                ).float()
+                occ = _blur2d(conf * in_bounds, 1.0).clamp(0.0, 1.0)
+                bwd_list.append(bwd)
+                occ_list.append(occ)
+            bwd_flows = torch.cat(bwd_list, dim=0)
+            bwd_flows[:, 0] *= cw / fw
+            bwd_flows[:, 1] *= ch / fh
+            return bwd_flows.to(device), torch.cat(occ_list, dim=0).to(device)
+        except (NotImplementedError, RuntimeError):
+            pass
+        finally:
+            raft.to(torch.device("cpu"))
 
     scale = min(1.0, max_side / max(h, w))
     fh = max(16, int(round(h * scale / 2.0)) * 2)
@@ -138,10 +237,10 @@ def compute_optical_flow(images: torch.Tensor, max_side: int = 1024):
     use_cv2 = cv2 is not None and np is not None
     dis = None
     if use_cv2:
-        if hasattr(cv2, "DISOpticalFlow_create"):
-            dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
-            dis.setFinestScale(0)
-        gray_np = (gray[:, 0].numpy() * 255.0).round().astype(np.uint8)
+        dis = _make_dis_estimator()
+        # Mild Gaussian pre-blur prevents DIS from locking onto static sensor grain/compression noise.
+        gray_blur = _blur2d(gray, 2.0).clamp(0.0, 1.0)
+        gray_np = (gray_blur[:, 0].numpy() * 255.0).round().astype(np.uint8)
 
     base_small = _make_base_grid(fh, fw, torch.device("cpu"))[None]
     bwd_list = []
@@ -177,8 +276,8 @@ def compute_optical_flow(images: torch.Tensor, max_side: int = 1024):
         occ_list.append(occ)
 
     bwd_flows = torch.cat(bwd_list, dim=0)
-    bwd_flows[:, 0] *= w / fw
-    bwd_flows[:, 1] *= h / fh
+    bwd_flows[:, 0] *= cw / fw
+    bwd_flows[:, 1] *= ch / fh
     return bwd_flows.to(device), torch.cat(occ_list, dim=0).to(device)
 
 
@@ -277,6 +376,38 @@ def warp_noise_sequence(
         out[f] = coarse
 
     return out
+
+
+def stabilize_color_tone(
+    x0: torch.Tensor,
+    step_idx: int,
+    num_steps: int,
+    strength: float,
+):
+    """In place: non-spatial per-channel mean/std matching across frames on x0 (B, C, H, W).
+
+    Used instead of spatial 16x16 cross-frame patch attention when optical flow is active so global
+    exposure, contrast, and color palette stay consistent across frames with zero spatial screen-door bias.
+    """
+    if strength <= 0.0 or x0.shape[0] <= 1:
+        return
+    progress = step_idx / num_steps
+    # Gentle decay from 0.75 * strength down to 0.25 * strength so final exposure stays steady.
+    w = strength * (0.25 + 0.50 * 0.5 * (1.0 + math.cos(math.pi * progress)))
+    mean0 = x0[0:1].mean(dim=(-2, -1), keepdim=True)
+    std0 = x0[0:1].std(dim=(-2, -1), keepdim=True).clamp(min=1e-3)
+    prev_mean, prev_std = mean0, std0
+    for f in range(1, x0.shape[0]):
+        cur = x0[f : f + 1]
+        cur_mean = cur.mean(dim=(-2, -1), keepdim=True)
+        cur_std = cur.std(dim=(-2, -1), keepdim=True).clamp(min=1e-3)
+        tgt_mean = 0.25 * mean0 + 0.75 * prev_mean
+        tgt_std = 0.25 * std0 + 0.75 * prev_std
+        scale = (tgt_std / cur_std).clamp(0.75, 1.33)
+        matched = (cur - cur_mean) * scale + tgt_mean
+        cur.lerp_(matched, w)
+        prev_mean = cur.mean(dim=(-2, -1), keepdim=True)
+        prev_std = cur.std(dim=(-2, -1), keepdim=True).clamp(min=1e-3)
 
 
 def anchor_x0(

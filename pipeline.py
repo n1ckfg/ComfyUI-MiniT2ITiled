@@ -13,6 +13,7 @@ try:
         anchor_x0,
         build_tile_flow_grids,
         compute_optical_flow,
+        stabilize_color_tone,
         temporal_bilateral_stabilize,
         warp_noise_sequence,
     )
@@ -21,6 +22,7 @@ except ImportError:
         anchor_x0,
         build_tile_flow_grids,
         compute_optical_flow,
+        stabilize_color_tone,
         temporal_bilateral_stabilize,
         warp_noise_sequence,
     )
@@ -454,6 +456,29 @@ def tile_starts(length, size, overlap):
     return [(length - size) * i // (n - 1) for i in range(n)]
 
 
+# Low-discrepancy 2D R2 sequence constants (1 / plastic constant, 1 / plastic constant^2)
+# for cycling sub-patch canvas shifts across Euler steps.
+_R2_A1 = 0.7548776662466927
+_R2_A2 = 0.5698402909980532
+
+
+def _crop_reflect_pad_grad(g_pad: torch.Tensor, sy: int, sx: int, height: int, width: int) -> torch.Tensor:
+    """Adjoint of F.pad(x, (sx, pad_w - sx, sy, pad_h - sy), mode='reflect') for VJP backprop."""
+    ph, pw = g_pad.shape[-2:]
+    pb = ph - sy - height
+    pr = pw - sx - width
+    g = g_pad[:, :, sy : sy + height, sx : sx + width].clone()
+    if sx > 0:
+        g[:, :, :, 1 : sx + 1] += g_pad[:, :, sy : sy + height, :sx].flip(-1)
+    if pr > 0:
+        g[:, :, :, width - pr - 1 : width - 1] += g_pad[:, :, sy : sy + height, sx + width :].flip(-1)
+    if sy > 0:
+        g[:, :, 1 : sy + 1, :] += g_pad[:, :, :sy, sx : sx + width].flip(-2)
+    if pb > 0:
+        g[:, :, height - pb - 1 : height - 1, :] += g_pad[:, :, sy + height :, sx : sx + width].flip(-2)
+    return g
+
+
 def _repeat_batch(tensor, k: int, b: int):
     if k == 1:
         return tensor
@@ -684,6 +709,9 @@ class DiffusionModel(nn.Module):
         global_structure=0.0,
         callback=None,
         guide=None,
+        negative_text=None,
+        negative_mask=None,
+        flow_images=None,
     ):
         # The canvas x stays float32 and the model runs in its own dtype. Noise is drawn from generator on the
         # CPU so a seed gives the same image on every device. image (float32, [-1, 1]) sets the canvas size.
@@ -691,6 +719,7 @@ class DiffusionModel(nn.Module):
         device = text.device
         dtype = next(self.parameters()).dtype
         size = self.cfg.image_size
+        patch = self.cfg.patch_size
         channels = self.cfg.in_channels
         n_T = self.cfg.n_T
         if image is not None:
@@ -699,13 +728,19 @@ class DiffusionModel(nn.Module):
         flow_strength = min(max(float(flow_consistency), 0.0), 1.0)
         tc_strength = min(max(float(temporal_consistency), 0.0), 1.0)
         global_strength = min(max(float(global_structure), 0.0), 1.0)
-        bwd_flows = occ_masks = None
-        if image is not None and image.shape[0] > 1 and b > 1 and flow_strength > 0.0:
-            if image.shape[0] != b:
-                raise ValueError(f"Image batch size {image.shape[0]} does not match prompt batch size {b}")
-            bwd_flows, occ_masks = compute_optical_flow(image)
-        elif image is not None and image.shape[0] not in (1, b):
+        if image is not None and image.shape[0] not in (1, b):
             raise ValueError(f"Image batch size {image.shape[0]} does not match prompt batch size {b}")
+        bwd_flows = occ_masks = None
+        if b > 1 and flow_strength > 0.0:
+            flow_src = None
+            if image is not None and image.shape[0] > 1:
+                flow_src = image
+            elif flow_images is not None and flow_images.shape[0] == b:
+                flow_src = flow_images
+            if flow_src is not None:
+                bwd_flows, occ_masks = compute_optical_flow(flow_src, canvas_size=(height, width))
+                bwd_flows = bwd_flows.to(device)
+                occ_masks = occ_masks.to(device)
 
         def randn(n):
             return torch.randn(n, channels, height, width, generator=generator).to(device)
@@ -725,22 +760,19 @@ class DiffusionModel(nn.Module):
         t_start = 1.0 - denoise
         if image is not None:
             x = torch.lerp(x, image, t_start)
-        tiles = self.tile_weights(height, width, tile_overlap, device)
-        tile_flow_grids = None
-        if bwd_flows is not None and tc_strength > 0.0:
-            tile_flow_grids = build_tile_flow_grids(bwd_flows, occ_masks, (height, width), tiles, size, self.cfg.patch_size)
+        # Shift canvas sub-patch phase (0..15 px) per step along any tiled axis that adds zero extra tiles,
+        # making MMJiT shift-equivariant and eliminating fixed 16x16 patch-grid and tile-seam alignment.
+        pad_h = patch if height > size and len(tile_starts(height + patch, size, tile_overlap)) == len(tile_starts(height, size, tile_overlap)) else 0
+        pad_w = patch if width > size and len(tile_starts(width + patch, size, tile_overlap)) == len(tile_starts(width, size, tile_overlap)) else 0
+        tiles = self.tile_weights(height + pad_h, width + pad_w, tile_overlap, device)
         # Canvases at least two tiles tall and wide also get a pooled whole-canvas pass, at full weight for the
         # first half of sampling and fading out by global_end. Ending it earlier lets tiles add their own subjects.
         global_factor = min(height, width) // size
         global_end = 0.9
-        global_tiles = global_flow_grids = None
+        global_tiles = None
         if global_strength > 0.0 and global_factor >= 2:
             gh, gw = height // global_factor, width // global_factor
             global_tiles = self.tile_weights(gh, gw, tile_overlap, device)
-            if bwd_flows is not None and tc_strength > 0.0:
-                global_flow_grids = build_tile_flow_grids(
-                    bwd_flows / global_factor, occ_masks, (gh, gw), global_tiles, size, self.cfg.patch_size
-                )
         tile_callback = None
         if callback is not None:
             total = n_T * len(tiles)
@@ -755,7 +787,15 @@ class DiffusionModel(nn.Module):
         text_dtype = text.to(dtype)
         mask_dtype = mask.to(dtype)
         cond_prepared = self.net.prepare_text(text_dtype, mask_dtype)
-        uncond_prepared = self.net.prepare_text(text_dtype, torch.zeros_like(mask_dtype)) if cfg_scale != 1.0 else None
+        if cfg_scale == 1.0:
+            uncond_prepared = None
+        elif negative_text is not None and negative_mask is not None:
+            if negative_text.shape[0] == 1 and b > 1:
+                negative_text = negative_text.expand(b, -1, -1)
+                negative_mask = negative_mask.expand(b, -1)
+            uncond_prepared = self.net.prepare_text(negative_text.to(dtype), negative_mask.to(dtype))
+        else:
+            uncond_prepared = self.net.prepare_text(text_dtype, torch.zeros_like(mask_dtype))
         if guide is not None:
             # ComfyUI loads weights under inference_mode and autograd can't save inference tensors,
             # so guidance backpropagates through a detached clone that lives only for this call.
@@ -771,28 +811,40 @@ class DiffusionModel(nn.Module):
             t_cur = t_start + (1.0 - t_start) * i / n_T
             t_next = t_start + (1.0 - t_start) * (i + 1) / n_T
             step_progress = i / n_T
-            # Cosine-taper cross-frame attention so fine textures don't lock to 16x16 patch coordinates.
-            # When optical flow is active, omit the unwarped frame-0 anchor and finish by 45% progress
-            # so cross-frame attention aligns global color/style while pixel-space transport carries motion.
-            tc_end = 0.45 if bwd_flows is not None else 0.70
-            if tc_strength > 0.0 and step_progress < tc_end:
-                step_tc = tc_strength * 0.5 * (1.0 + math.cos(math.pi * step_progress / tc_end))
-                step_use_anchor = bwd_flows is None and step_progress < 0.40
+            # Spatial 16x16 cross-frame attention is only used on static/no-flow batches; when optical flow
+            # is active, patch-grid K/V sharing pins sub-16px brushstrokes to screen coordinates, so
+            # temporal_consistency switches to non-spatial global color/tone matching on x0 instead.
+            if bwd_flows is None and tc_strength > 0.0 and step_progress < 0.70:
+                step_tc = tc_strength * 0.5 * (1.0 + math.cos(math.pi * step_progress / 0.70))
+                step_use_anchor = step_progress < 0.40
             else:
                 step_tc = 0.0
                 step_use_anchor = False
-            step_flow_grids = tile_flow_grids if step_tc > 0.0 else None
-            step_global_flow_grids = global_flow_grids if step_tc > 0.0 else None
             step_uncond = uncond_prepared if self.cfg.cfg_interval[0] <= t_cur <= self.cfg.cfg_interval[1] else None
             need_guide = guide is not None and guide.active(step_progress)
             t_vec = torch.full((b,), t_cur, device=device)
-            x0, x0_cond = self.tiled_x0(
-                x, t_vec, cfg_scale, tiles, cond_prepared, step_uncond, tile_callback, batch_state,
+            sy = int(((i * _R2_A1) % 1.0) * pad_h) if pad_h else 0
+            sx = int(((i * _R2_A2) % 1.0) * pad_w) if pad_w else 0
+            if pad_h or pad_w:
+                x_in = F.pad(x, (sx, pad_w - sx, sy, pad_h - sy), mode="reflect")
+            else:
+                x_in = x
+            x0_in, x0_cond_in = self.tiled_x0(
+                x_in, t_vec, cfg_scale, tiles, cond_prepared, step_uncond, tile_callback, batch_state,
                 temporal_consistency=step_tc,
                 temporal_use_anchor=step_use_anchor,
-                tile_flow_grids=step_flow_grids,
                 need_cond=need_guide,
             )
+            if pad_h or pad_w:
+                x0 = x0_in[:, :, sy : sy + height, sx : sx + width].contiguous()
+                if x0_cond_in is x0_in:
+                    x0_cond = x0
+                elif x0_cond_in is not None:
+                    x0_cond = x0_cond_in[:, :, sy : sy + height, sx : sx + width].contiguous()
+                else:
+                    x0_cond = None
+            else:
+                x0, x0_cond = x0_in, x0_cond_in
             if global_tiles is not None and step_progress < global_end:
                 fade = max(step_progress - 0.5, 0.0) / (global_end - 0.5)
                 weight = global_strength * 0.5 * (1.0 + math.cos(math.pi * fade))
@@ -801,12 +853,19 @@ class DiffusionModel(nn.Module):
                     tile_callback, batch_state,
                     temporal_consistency=step_tc,
                     temporal_use_anchor=step_use_anchor,
-                    tile_flow_grids=step_global_flow_grids,
                 )
             if need_guide:
-                vjp = lambda grad_x0: self.tiled_x0_vjp(params, x, t_vec, vjp_prepared, tiles, grad_x0)
+                if pad_h or pad_w:
+                    def vjp(grad_x0):
+                        grad_pad = F.pad(grad_x0, (sx, pad_w - sx, sy, pad_h - sy), mode="constant", value=0.0)
+                        g_pad = self.tiled_x0_vjp(params, x_in, t_vec, vjp_prepared, tiles, grad_pad)
+                        return _crop_reflect_pad_grad(g_pad, sy, sx, height, width)
+                else:
+                    vjp = lambda grad_x0: self.tiled_x0_vjp(params, x, t_vec, vjp_prepared, tiles, grad_x0)
                 x0 = x0 - guide.correction(x0_cond, step_progress, vjp)
             if bwd_flows is not None:
+                if tc_strength > 0.0:
+                    stabilize_color_tone(x0, i, n_T, tc_strength)
                 anchor_x0(x0, i, n_T, bwd_flows, occ_masks, flow_strength)
             # Euler step on the x-prediction velocity (x0 - x) / (1 - t).
             x = torch.lerp(x, x0, (t_next - t_cur) / max(1.0 - t_cur, 0.001))
@@ -923,13 +982,14 @@ class MiniT2IMMJiTModel(ModelMixin, ConfigMixin):
     def forward(self, img, t, context, attn_mask):
         return self.model.net(img, t, context, attn_mask)
 
-    def sample(self, text, mask, cfg_scale=6.0, generator=None, progress=False, image=None, height=512, width=512, denoise=1.0, tile_overlap=64, tile_batch_size=1, temporal_consistency=0.0, shared_noise=0.0, flow_consistency=0.0, global_structure=0.0, callback=None, guide=None):
+    def sample(self, text, mask, cfg_scale=6.0, generator=None, progress=False, image=None, height=512, width=512, denoise=1.0, tile_overlap=64, tile_batch_size=1, temporal_consistency=0.0, shared_noise=0.0, flow_consistency=0.0, global_structure=0.0, callback=None, guide=None, negative_text=None, negative_mask=None, flow_images=None):
         return self.model.sample(
             text, mask, cfg_scale=cfg_scale, generator=generator, progress=progress,
             image=image, height=height, width=width, denoise=denoise, tile_overlap=tile_overlap, tile_batch_size=tile_batch_size,
             temporal_consistency=temporal_consistency, shared_noise=shared_noise,
             flow_consistency=flow_consistency, global_structure=global_structure,
-            callback=callback, guide=guide,
+            callback=callback, guide=guide, negative_text=negative_text, negative_mask=negative_mask,
+            flow_images=flow_images,
         )
 
 
@@ -1060,6 +1120,9 @@ class MiniT2ITextToImagePipeline(nn.Module):
         callback=None,
         guide=None,
         prompt_embeds: Optional[tuple] = None,
+        negative_prompt: Optional[Union[str, List[str]]] = None,
+        negative_prompt_embeds: Optional[tuple] = None,
+        flow_images: Optional[torch.Tensor] = None,
     ):
         device = next(self.transformer.parameters()).device
         if isinstance(prompt, str):
@@ -1078,6 +1141,20 @@ class MiniT2ITextToImagePipeline(nn.Module):
                 attn = attn.to(device)
             else:
                 text, attn = self._encode_prompt(prompt_batch, device)
+            neg_text = neg_attn = None
+            if guidance_scale != 1.0:
+                if negative_prompt_embeds is not None:
+                    neg_text, neg_attn = negative_prompt_embeds
+                    neg_text = neg_text.to(device)
+                    neg_attn = neg_attn.to(device)
+                elif negative_prompt is not None and (not isinstance(negative_prompt, str) or negative_prompt.strip()):
+                    if isinstance(negative_prompt, str):
+                        neg_batch = [negative_prompt] * len(prompt_batch)
+                    else:
+                        neg_batch = []
+                        for p in negative_prompt:
+                            neg_batch.extend([p] * num_images_per_prompt)
+                    neg_text, neg_attn = self._encode_prompt(neg_batch, device)
             model_dtype = next(self.transformer.parameters()).dtype
             images = self.transformer.sample(
                 text.to(dtype=model_dtype),
@@ -1097,6 +1174,9 @@ class MiniT2ITextToImagePipeline(nn.Module):
                 global_structure=global_structure,
                 callback=callback,
                 guide=guide,
+                negative_text=neg_text.to(dtype=model_dtype) if neg_text is not None else None,
+                negative_mask=neg_attn.to(dtype=model_dtype) if neg_attn is not None else None,
+                flow_images=flow_images,
             )
         finally:
             self.transformer.model.cfg.n_T = old_steps
