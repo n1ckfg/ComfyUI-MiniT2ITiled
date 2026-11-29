@@ -76,6 +76,18 @@ class EdgeControl:
         )
 
 
+def _clone_param(p: torch.Tensor, device: torch.device) -> torch.Tensor:
+    # ComfyUI loads weights under inference_mode (which autograd can't save) and, under Dynamic VRAM (aimdo),
+    # stages large weights on CPU with _model_dtype set and a vbar buffer sized for _model_dtype.
+    # Cloning directly onto `device` in _model_dtype avoids vbar buffer-size mismatches and inference-mode caches.
+    model_dtype = getattr(p, "_model_dtype", None)
+    if getattr(p, "is_meta", False):
+        return torch.zeros(p.shape, device=device, dtype=model_dtype or p.dtype)
+    if model_dtype is not None:
+        return p.detach().to(device=device, dtype=model_dtype, copy=True)
+    return p.detach().to(device=device, copy=True)
+
+
 class DepthControl:
     # control["image"]: depth map in [0, 1], near = white. Depth Anything 3 estimates depth from the x0 prediction;
     # correlation makes the match independent of the target's depth scale and offset.
@@ -83,8 +95,10 @@ class DepthControl:
         self.strength, self.start, self.end = control["strength"], control["start"], control["end"]
         self.net = control["depth_model"].model.diffusion_model
         self.dtype = self.net.dtype or torch.float32
-        # ComfyUI loads weights under inference_mode, which autograd can't save; clone for this call only.
-        self.params = {k: p.clone() for k, p in itertools.chain(self.net.named_parameters(), self.net.named_buffers())}
+        self.params = {
+            k: _clone_param(p, device)
+            for k, p in itertools.chain(self.net.named_parameters(), self.net.named_buffers())
+        }
         self.size = compute_target_size(height, width, 504)
         self.mean = torch.tensor(IMAGENET_MEAN, device=device).view(1, 3, 1, 1)
         self.std = torch.tensor(IMAGENET_STD, device=device).view(1, 3, 1, 1)

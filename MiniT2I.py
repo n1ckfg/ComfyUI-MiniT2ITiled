@@ -1,4 +1,5 @@
 from collections import OrderedDict
+from pathlib import Path
 from comfy_api.latest import io
 import torch
 from .pipeline import MiniT2IPipeline
@@ -23,7 +24,7 @@ _PIPELINE = MiniT2IPipeline()
 def _load_pretrained_local_first(loader_cls, repo_id, **kwargs):
     try:
         return loader_cls.from_pretrained(repo_id, local_files_only=True, **kwargs)
-    except OSError:
+    except (OSError, TypeError, ValueError):
         return loader_cls.from_pretrained(repo_id, **kwargs)
 
 
@@ -224,7 +225,7 @@ class MiniT2ISampler(io.ComfyNode):
         output = _PIPELINE(
             prompt,
             transformer, te_module, tokenizer,
-            model_dir=transformer.config._name_or_path.parent,
+            model_dir=Path(transformer.config._name_or_path).parent,
             guidance_scale=guidance,
             num_inference_steps=steps,
             num_images_per_prompt=num_images,

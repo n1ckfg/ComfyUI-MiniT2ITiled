@@ -1240,7 +1240,7 @@ class MiniT2IPipeline(DiffusionPipeline):
         ]
         if not local_files_only:
             try:
-                return Path(
+                cached = Path(
                     snapshot_download(
                         repo_id=str(repo_id_or_path),
                         revision=revision,
@@ -1249,6 +1249,14 @@ class MiniT2IPipeline(DiffusionPipeline):
                         allow_patterns=allow_patterns,
                     )
                 )
+                transformer_dir = cached / model_dir / "transformer"
+                scheduler_dir = cached / model_dir / "scheduler"
+                if (
+                    (transformer_dir / "config.json").is_file()
+                    and (scheduler_dir / "scheduler_config.json").is_file()
+                    and (any(transformer_dir.glob("*.safetensors")) or any(transformer_dir.glob("*.bin")))
+                ):
+                    return cached
             except OSError:
                 pass
         return Path(
